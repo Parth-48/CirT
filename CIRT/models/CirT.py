@@ -1,24 +1,24 @@
 from functools import lru_cache
+from typing import Optional
 
 import numpy as np
 import torch
 import torch.nn as nn
-from timm.models.vision_transformer import trunc_normal_, Block
+import torch.nn.functional as F
+from timm.models.vision_transformer import trunc_normal_
+from timm.layers import DropPath, use_fused_attn, Mlp
 from torch.jit import Final
 
-import torch.nn.functional as F
-from typing import Optional
-from timm.layers import DropPath, use_fused_attn, Mlp
 
 class PatchEmbed(nn.Module):
     def __init__(
-            self,
-            img_size=[121, 240],
-            in_chans=63,
-            embed_dim=768,
-            norm_layer=None,
-            flatten=True,
-            bias=True,
+        self,
+        img_size=[29, 1440],
+        in_chans=8,
+        embed_dim=768,
+        norm_layer=None,
+        flatten=True,
+        bias=True,
     ):
         super().__init__()
         self.img_size = img_size
@@ -36,18 +36,20 @@ class PatchEmbed(nn.Module):
         x = self.norm(x)
         return x
 
+
 class Attention(nn.Module):
     fused_attn: Final[bool]
 
     def __init__(
-            self,
-            dim: int,
-            num_heads: int = 8,
-            qkv_bias: bool = False,
-            qk_norm: bool = False,
-            attn_drop: float = 0.,
-            proj_drop: float = 0.,
-            norm_layer: nn.Module = nn.LayerNorm,
+        self,
+        dim: int,
+        num_heads: int = 8,
+        num_patches: int = 29,
+        qkv_bias: bool = False,
+        qk_norm: bool = False,
+        attn_drop: float = 0.,
+        proj_drop: float = 0.,
+        norm_layer: nn.Module = nn.LayerNorm,
     ) -> None:
         super().__init__()
         assert dim % num_heads == 0, 'dim should be divisible by num_heads'
@@ -56,23 +58,18 @@ class Attention(nn.Module):
         self.scale = self.head_dim ** -0.5
         self.fused_attn = use_fused_attn()
         self.dim = dim
-        self.attn_bias = nn.Parameter(torch.zeros(121, 121, 2), requires_grad=True)
+        self.attn_bias = nn.Parameter(torch.zeros(num_patches, num_patches, 2), requires_grad=True)
 
-        # self.qkv = CLinear(dim, dim * 3, bias=qkv_bias)
         self.qkv = nn.Linear((dim // 2 + 1) * 2, dim * 3, bias=qkv_bias)
         self.q = nn.Linear((dim // 2 + 1) * 2, dim, bias=qkv_bias)
         self.k = nn.Linear((dim // 2 + 1) * 2, dim, bias=qkv_bias)
         self.v = nn.Linear((dim // 2 + 1) * 2, dim, bias=qkv_bias)
 
-
         self.q_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
         self.k_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
         self.attn_drop = nn.Dropout(attn_drop)
-        # self.proj = CLinear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
         self.proj = nn.Linear(dim, dim)
-        # self.proj_drop = nn.Dropout(proj_drop)
-
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, N, C = x.shape
@@ -81,14 +78,11 @@ class Attention(nn.Module):
         x = torch.view_as_real(x)
         x = torch.cat((x[:, :, :, 0], -x[:, :, :, 1]), dim=-1)
 
-        # qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        # q, k, v = qkv.unbind(0)
         q = self.q(x).reshape(B, self.num_heads, N, self.head_dim)
         k = self.k(x).reshape(B, self.num_heads, N, self.head_dim)
         v = self.v(x).reshape(B, self.num_heads, N, self.head_dim)
         q = q * self.scale
-        attn = q @ k.transpose(-2, -1) 
-
+        attn = q @ k.transpose(-2, -1)
 
         attn = attn.softmax(dim=-1)
         attn = self.attn_drop(attn)
@@ -98,7 +92,7 @@ class Attention(nn.Module):
         x = self.proj_drop(x)
 
         real, img = torch.split(x, x.shape[-1] // 2, dim=-1)
-        x = torch.stack([real,-img], dim=-1)
+        x = torch.stack([real, -img], dim=-1)
         x = torch.view_as_complex(x)
         x = torch.fft.irfft(x, self.dim, norm="forward")
 
@@ -107,10 +101,10 @@ class Attention(nn.Module):
 
 class LayerScale(nn.Module):
     def __init__(
-            self,
-            dim: int,
-            init_values: float = 1e-5,
-            inplace: bool = False,
+        self,
+        dim: int,
+        init_values: float = 1e-5,
+        inplace: bool = False,
     ) -> None:
         super().__init__()
         self.inplace = inplace
@@ -120,28 +114,29 @@ class LayerScale(nn.Module):
         return x.mul_(self.gamma) if self.inplace else x * self.gamma
 
 
-
 class Block(nn.Module):
     def __init__(
-            self,
-            dim: int,
-            num_heads: int,
-            mlp_ratio: float = 4.,
-            qkv_bias: bool = False,
-            qk_norm: bool = False,
-            proj_drop: float = 0.,
-            attn_drop: float = 0.,
-            init_values: Optional[float] = None,
-            drop_path: float = 0.,
-            act_layer: nn.Module = nn.GELU,
-            norm_layer: nn.Module = nn.LayerNorm,
-            mlp_layer: nn.Module = Mlp,
+        self,
+        dim: int,
+        num_heads: int,
+        num_patches: int = 29,
+        mlp_ratio: float = 4.,
+        qkv_bias: bool = False,
+        qk_norm: bool = False,
+        proj_drop: float = 0.,
+        attn_drop: float = 0.,
+        init_values: Optional[float] = None,
+        drop_path: float = 0.,
+        act_layer: nn.Module = nn.GELU,
+        norm_layer: nn.Module = nn.LayerNorm,
+        mlp_layer: nn.Module = Mlp,
     ) -> None:
         super().__init__()
         self.norm1 = norm_layer(dim)
         self.attn = Attention(
             dim,
             num_heads=num_heads,
+            num_patches=num_patches,
             qkv_bias=qkv_bias,
             qk_norm=qk_norm,
             attn_drop=attn_drop,
@@ -170,9 +165,9 @@ class Block(nn.Module):
 class Model(nn.Module):
     def __init__(
         self,
-        img_size=[121, 240],
-        input_size=63,
-        patch_size=124,
+        img_size=[29, 1440],
+        input_size=8,
+        patch_size=1440,
         embed_dim=256,
         depth=8,
         decoder_depth=2,
@@ -183,41 +178,33 @@ class Model(nn.Module):
     ):
         super().__init__()
 
-        # TODO: remove time_history parameter
         self.img_size = img_size
         self.patch_size = img_size[1]
         self.input_size = input_size
         self.token_embeds = PatchEmbed(img_size, input_size, embed_dim)
-        # self.token_embeds = nn.Linear(img_size[0] * 2, embed_dim)
         self.num_patches = self.token_embeds.num_patches
         self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches, embed_dim), requires_grad=True)
-        # self.pos_embed = PosEmbed(embed_dim=embed_dim)
-        
-
-        # --------------------------------------------------------------------------
 
         # ViT backbone
         self.pos_drop = nn.Dropout(p=drop_rate)
-        dpr = [x.item() for x in torch.linspace(0, drop_path, depth)]  # stochastic depth decay rule
+        dpr = [x.item() for x in torch.linspace(0, drop_path, depth)]
         self.blocks = nn.ModuleList(
             [
                 Block(
                     embed_dim,
                     num_heads,
-                    mlp_ratio,
+                    num_patches=self.num_patches,
+                    mlp_ratio=mlp_ratio,
                     qkv_bias=True,
                     drop_path=dpr[i],
                     norm_layer=nn.LayerNorm,
-                    # drop=drop_rate,
                 )
                 for i in range(depth)
             ]
         )
         self.norm = nn.LayerNorm(embed_dim)
 
-        # --------------------------------------------------------------------------
-
-        # prediction head
+        # Prediction head
         self.head = nn.ModuleList()
         for _ in range(decoder_depth):
             self.head.append(nn.Linear(embed_dim, embed_dim))
@@ -225,16 +212,11 @@ class Model(nn.Module):
         self.head.append(nn.Linear(embed_dim, self.input_size * 2 * self.img_size[1]))
         self.head = nn.Sequential(*self.head)
 
-        # --------------------------------------------------------------------------
-
         self.initialize_weights()
 
     def initialize_weights(self):
-        # token embedding layer
         w = self.token_embeds.proj.weight.data
         trunc_normal_(w.view([w.shape[0], -1]), std=0.02)
-
-        # initialize nn.Linear and nn.LayerNorm
         self.apply(self._init_weights)
 
     def _init_weights(self, m):
@@ -246,15 +228,10 @@ class Model(nn.Module):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
 
-
     def unpatchify(self, x: torch.Tensor, h=None, w=None):
-        """
-        x: (B, L, V * patch_size)
-        return imgs: (B, V, H, W)
-        """
         p = self.patch_size
         c = self.input_size
-        h = self.img_size[0] // 1
+        h = self.img_size[0]
         w = self.img_size[1] // p
         assert h * w == x.shape[1]
 
@@ -264,21 +241,10 @@ class Model(nn.Module):
         return imgs
 
     def forward_encoder(self, x: torch.Tensor):
-        # x: `[B, V, H, W]` shape.
-
-        # tokenize each variable separately
-        # x = torch.fft.rfft(x, norm="forward")
-        # x = torch.view_as_real(x)
-        # x = torch.cat((x[:, :, :, :, 0], -x[:, :, :, :, 1]), dim=-1)
-
         x = self.token_embeds(x)
-
-        # pos_embed = self.pos_embed()
-        # add pos embedding
         x = x + self.pos_embed
         x = self.pos_drop(x)
 
-        # apply Transformer blocks
         for blk in self.blocks:
             x = blk(x)
         x = self.norm(x)
@@ -287,12 +253,7 @@ class Model(nn.Module):
 
     def forward(self, x):
         B, V, H, W = x.shape
-        # print(x.shape)
         out_transformers = self.forward_encoder(x)  # B, L, D
-        preds = self.head(out_transformers)  # B, L, V*p*p
+        preds = self.head(out_transformers)         # B, L, 2*C*W
         preds = self.unpatchify(preds)
-
-        # real, img = torch.split(preds, preds.shape[-1] // 2, dim=-1)
-        # preds = torch.cat([real, -img], dim=-1)
-        # preds = torch.fft.irfft(preds, W, norm="forward")
         return preds

@@ -13,6 +13,13 @@ GraphS2S/
 eval_sota*
 env/
 scripts/graphcast*
+# Data, checkpoints, and Lightning logs
+data_download/*
+!data_download/.gitkeep
+lightning_logs/
+*.ckpt
+
+
 # C extensions
 *.so
 
